@@ -201,7 +201,10 @@ def test_lookup_uses_only_get_camel_case_metadata_and_finite_timeout() -> None:
         "album_name": ["glass gardens"], "duration": ["120.0"],
     }
     assert "PassportCompanion/0.1.0" in request.get_header("User-agent")
-    assert "https://" in request.get_header("User-agent")
+    assert request.get_header("User-agent") == (
+        "PassportCompanion/0.1.0 "
+        "(https://github.com/Bowen-Wang-dev/AI-Passport-Spotify-Controller)"
+    )
     assert request.get_header("Accept-encoding") == "identity"
     assert 0 < timeout <= 30
     assert response.closed and response.read_sizes

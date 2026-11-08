@@ -9,14 +9,14 @@
 | 里程碑 | 工作 | 状态 |
 | --- | --- | --- |
 | **M0** | 需求冻结、文档和项目初始化 | **已完成文档初始化** |
-| **M1** | Windows Companion 本地能力验证 | **进行中：已有本地原型及离线测试；未完整验收** |
+| **M1** | Windows Companion 本地能力验证 | 已提供本地实现与离线回归；实机验收待完成 |
 | **M2** | AI Passport 固件静态 UI 与按键 | 未开始 |
 | **M3** | Wi-Fi 联调和真实 Spotify 数据 | 未开始 |
 | **M4** | 稳定性、打包、刷机说明和 v0.1 验收 | 未开始 |
 
-**状态更新：2026-11-07。** M1 代码和离线测试已存在，本次默认测试为 **246 passed / 2 skipped**；两项真实 Windows 集成测试本次未运行。历史实机记录、未完成项和本轮修改见 [阶段提交说明](SUBMISSION_STATUS.md)。M1 仍需真实同步歌词匹配、重启/广告/长期稳定性验证及独立评审；不能把“已实现”当作“完整验收通过”。M2–M4 仍未完成。
+M1 的安装、测试范围与历史实测记录见 [companion/README.md](../companion/README.md)。2026-11-08 修复使用“原生接受即激活、异步观察”的 UP 规则；修复前离线基线为 44 failed / 290 passed / 2 deselected，历史通过数不代表当前修复结果。本地实现与离线测试不等于实机验收通过；M1 未完整验收，Issue #1 保持开放，M2–M4 仍未开始。本轮仅源码交付，不创建 Release、tag 或安装包，不执行真实 Spotify 控制，不新增网络/固件。
 
-### M0：立项与规范（初始化阶段）
+### M0：立项与规范（本轮）
 
 产物：中英双语 README、产品需求、架构、协议、开发说明与路线图。功能范围锁定为**显示+三键控制**，不做设备端音频。
 
@@ -67,9 +67,12 @@
 
 | 场景 | 预期 |
 | --- | --- |
-| 播放中按 UP 一次 | 进度 0:00，同曲继续播放 |
-| 2 秒内第二次 UP | 上一首 |
-| 超过 2 秒再次 UP | 新一轮 Seek(0) |
+| 播放中按 UP 一次 | 发送 Seek(0)；原生接受即成功/pending，观察到新证据才标为 observed |
+| 接受返回起 0–2.000 秒（含边界）第二次有效同曲 UP | 经 identity/generation/严格截止时间原生门禁请求 Previous，无额外宽限 |
+| 异步观察没有新证据 | accepted-unconfirmed，不伪造完成、不撤销窗口 |
+| 明确切歌/连接变化、拒绝或观察到错误状态 | 撤销窗口 |
+| 超过 2 秒再次 UP | 新一轮 Seek(0)，没有隐式 Previous 回退 |
+| 终端真实 down/up/repeat 成批到达 | 只过滤长按 repeat，保留有效独立按压；批处理本身不证明合成输入 |
 | 暂停中按 UP | Seek(0) 后依然暂停 |
 | 按 OK | 播放/暂停切换 |
 | 按 DOWN | 下一首 |
@@ -90,12 +93,12 @@
 | Gate | Deliverable | Status |
 | --- | --- | --- |
 | **M0** | Bilingual scope and project documentation | Documentation initialized |
-| **M1** | Validate Windows Spotify, controls, art and synced lyrics locally | **In progress: local prototype and offline tests available; not fully qualified** |
+| **M1** | Validate Windows Spotify, controls, art and synced lyrics locally | Local implementation and offline regressions available; real-world qualification pending |
 | **M2** | Validate on-device static UI, buttons, font and memory | Not started |
 | **M3** | Integrate Wi-Fi protocol, live state and actual controls | Not started |
 | **M4** | Regression tests, reproducible builds and release instructions | Not started |
 
-**Status updated 2026-11-07:** the default offline suite produced **246 passed / 2 skipped**; real Windows integration was not rerun. M1 still needs live synced-lyric matching, restart/ad/soak validation and independent review. See the [interim submission report](SUBMISSION_STATUS.md) for the distinction between implementation, historical evidence and acceptance. M2–M4 remain incomplete.
+See [companion/README.md](../companion/README.md) for M1 installation, test scope and historical observations. The 2026-11-08 repair uses acceptance-based UP arming with asynchronous observation; the pre-repair offline baseline was 44 failed / 290 passed / 2 deselected, and historical passes are not current repair results. Local implementation and offline tests do not satisfy real-world acceptance; M1 remains unqualified, Issue #1 stays open and M2–M4 remain unstarted. This is source-only delivery: no Release, tag, installer, actual Spotify controls, network service or firmware.
 
 **M0:** Freeze exactly two functions: **display + simple control**. Exclude all device audio behavior. Keep README, specs, architecture and protocol mutually consistent.
 
@@ -107,4 +110,4 @@
 
 **M4: Release qualification.** Run tests for network loss, Spotify exit, missing lyrics, ads, invalid covers and extended runtime. Record dependency versions, produce reproducible firmware + Companion builds and flashing/recovery instructions, and review all third-party licensing. Release a “usable” v0.1 only after a real-world pass; otherwise mark artifacts experimental. **No release date promised.**
 
-The Chinese test matrix above is the shared bilingual checklist: each row maps to a button scenario, host-side changes, missing lyric/art content, reconnect, non-ASCII strings, and proof of **no audio stream or playback on Passport**.
+The Chinese test matrix above is the shared bilingual checklist. UP acceptance returned by the adapter starts a strict 0–2.000-second inclusive same-track window; only a second valid UP passing the native identity/generation/deadline gate requests Previous, with no grace. Missing asynchronous evidence remains accepted-unconfirmed without disarming; explicit track/connection changes, rejection or observed wrong state disarm. Timeout starts a fresh Seek(0), with no Previous fallback. Preserve physical down/up/repeat records and valid queued presses; batch arrival alone does not prove synthetic input. The remaining rows cover pause, transport, host changes, lyric/art fallbacks, reconnect, Unicode and proof of **no audio stream or playback on Passport**.

@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from passport_companion.buttons import ButtonController
+from passport_companion.buttons import ButtonController, inline_runner
 from passport_companion.mock import MockSpotifyAdapter
 from passport_companion.models import PlaybackSnapshot, PlaybackStatus
 
@@ -20,9 +20,9 @@ class Clock:
 
 @pytest.fixture
 def setup():
-    adapter = MockSpotifyAdapter()
     clock = Clock()
-    return adapter, clock, ButtonController(adapter, clock=clock)
+    adapter = MockSpotifyAdapter(clock=clock)
+    return adapter, clock, ButtonController(adapter, clock=clock, observation_runner=inline_runner)
 
 
 def test_ok_pause_play_and_down(setup):
@@ -136,13 +136,13 @@ def test_unavailable_and_reconnect(setup):
     assert controller.press("up").action == "seek_zero"
 
 
-def test_window_starts_after_success_not_dispatch(setup):
+def test_window_starts_after_acceptance_not_before_dispatch(setup):
     adapter, clock, controller = setup
     seek = adapter.seek
 
-    def slow_seek(position):
+    def slow_seek(position, **preconditions):
         clock.advance(1.5)
-        return seek(position)
+        return seek(position, **preconditions)
 
     adapter.seek = slow_seek
     assert controller.press("up").ok
@@ -154,13 +154,14 @@ def test_change_during_seek_does_not_arm(setup):
     adapter, clock, controller = setup
     seek = adapter.seek
 
-    def changed_seek(position):
-        result = seek(position)
+    def changed_seek(position, **preconditions):
+        result = seek(position, **preconditions)
         adapter.state = replace(adapter.state, track_revision=100)
         return result
 
     adapter.seek = changed_seek
-    assert controller.press("up").error == "state_changed"
+    assert controller.press("up").accepted
+    assert controller.last_observation.error == "state_changed"
     clock.advance(0.1)
     controller.press("up")
     assert all(c[0] == "seek_zero" for c in adapter.calls)

@@ -41,7 +41,7 @@ _PROCESS_RATE_LIMIT_DISABLED = threading.Event()
 _TIMESTAMP = re.compile(r"\[([0-9]{1,3}):([0-5][0-9])(?:\.([0-9]{1,3}))?\]")
 _OFFSET = re.compile(r"^\[offset:([+-]?[0-9]{1,8})\]$", re.IGNORECASE)
 _ENDPOINT = "https://lrclib.net/api/get"
-_DEFAULT_USER_AGENT = "PassportCompanion/0.1.0 (https://github.com/FoloToy/ai-passport)"
+_DEFAULT_USER_AGENT = "PassportCompanion/0.1.0 (https://github.com/Bowen-Wang-dev/AI-Passport-Spotify-Controller)"
 
 
 @dataclass(frozen=True, slots=True)

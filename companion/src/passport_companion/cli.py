@@ -9,11 +9,14 @@ import math
 import platform
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from itertools import count
 from typing import Any
 
 from . import __version__
+from .buttons import ButtonController
+from .console_input import ConsoleInputError, WindowsConsoleInput
 from .lyrics import LyricsAdapter
 from .mock import MockSpotifyAdapter
 from .service import Companion
@@ -50,6 +53,8 @@ def _parser() -> argparse.ArgumentParser:
     press = sub.add_parser("press", help="Press buttons in one process, sharing the UP window")
     press.add_argument("buttons", nargs="+", choices=["up", "ok", "down"])
     press.add_argument("--gap", type=_positive_float, default=0.1)
+    press.add_argument("--observe", action="store_true",
+                       help="Wait up to 3 seconds for background seek results and emit separate events")
     return parser
 
 
@@ -69,8 +74,16 @@ def _emit(value: dict[str, Any], as_json: bool) -> None:
         print(json.dumps(value, ensure_ascii=True), flush=True)
         return
     if "action" in value:
-        print(f"{value['action']}: {'SUCCESS' if value['ok'] else 'FAILED'} "
-              f"{value.get('error') or ''} {_clean(value.get('detail', ''))}", flush=True)
+        if not value["ok"]:
+            outcome = "FAILED"
+        elif value.get("observed"):
+            outcome = "OBSERVED"
+        elif value.get("pending"):
+            outcome = "ACCEPTED (observation pending)"
+        else:
+            outcome = "ACCEPTED (unconfirmed)"
+        reason = value.get("error") or value.get("reason") or ""
+        print(f"{value['action']}: {outcome} {reason} {_clean(value.get('detail', ''))}", flush=True)
         return
     if "versions" in value:
         print(json.dumps(value, ensure_ascii=True, indent=2), flush=True)
@@ -90,6 +103,14 @@ def _emit(value: dict[str, Any], as_json: bool) -> None:
     print(f"capabilities={value['capabilities']} error={value['error'] or 'none'}", flush=True)
 
 
+def _emit_observations(service: Companion, as_json: bool) -> bool:
+    success = True
+    for result in service.drain_control_events():
+        _emit({"event": "seek_observation", **asdict(result)}, as_json)
+        success = success and result.ok
+    return success
+
+
 def _versions() -> dict[str, str]:
     result = {"python": platform.python_version(), "windows": platform.platform(), "companion": __version__}
     for package in ("libspotifyctl", "Pillow", "pytest"):
@@ -104,9 +125,14 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING,
                         format="%(levelname)s %(name)s: %(message)s")
-    if args.command == "watch" and args.interactive and (sys.platform != "win32" or not sys.stdin.isatty()):
-        _emit({"fatal": "Interactive watch requires a real Windows terminal"}, args.json)
-        return 2
+    if args.command == "watch" and args.interactive:
+        try:
+            terminal = sys.platform == "win32" and sys.stdin is not None and sys.stdin.isatty()
+        except (AttributeError, OSError, ValueError):
+            terminal = False
+        if not terminal:
+            _emit({"fatal": "Interactive watch requires a real Windows terminal"}, args.json)
+            return 2
     service: Companion | None = None
     try:
         spotify = MockSpotifyAdapter() if args.mock else WindowsSpotifyAdapter()
@@ -136,29 +162,34 @@ def main(argv: list[str] | None = None) -> int:
                 result = service.press(button)
                 success = success and result.ok
                 _emit(asdict(result), args.json)
+            if args.observe:
+                service.buttons.wait_for_observations(timeout=3.0)
+                success = _emit_observations(service, args.json) and success
             return 0 if success else 1
-        last: dict[str, Any] | None = None
-        for _tick in range(args.count) if args.count else count():
-            view = service.poll()
-            if view != last:
-                _emit(view, args.json)
-                last = view
-            until = time.monotonic() + args.interval
-            while time.monotonic() < until:
-                if args.interactive:
-                    import msvcrt
-                    if msvcrt.kbhit():
-                        key = msvcrt.getwch().lower()
-                        if key in {"\x00", "\xe0"}:
-                            msvcrt.getwch()
-                        elif key == "q":
-                            return 0
-                        elif key in {"u", "o", " ", "d"}:
-                            button = {"u": "up", "o": "ok", " ": "ok", "d": "down"}[key]
+        with WindowsConsoleInput() if args.interactive else nullcontext(None) as keyboard:
+            if keyboard is not None:
+                # Key-up already separates presses; queued clicks need no hardware debounce.
+                service.buttons.close()
+                service.buttons = ButtonController(spotify, clock=time.monotonic, debounce_seconds=0,
+                                                   on_observation=service.record_control_event)
+            last: dict[str, Any] | None = None
+            for _tick in range(args.count) if args.count else count():
+                view = service.poll()
+                if view != last:
+                    _emit(view, args.json)
+                    last = view
+                until = time.monotonic() + args.interval
+                while time.monotonic() < until:
+                    if keyboard is not None:
+                        for button in keyboard.poll():
+                            if button == "quit":
+                                return 0
                             _emit(asdict(service.press(button)), args.json)
-                time.sleep(0.01)
+                    _emit_observations(service, args.json)
+                    time.sleep(0.01)
+            _emit_observations(service, args.json)
         return 0
-    except SpotifyUnavailable as exc:
+    except (SpotifyUnavailable, ConsoleInputError) as exc:
         _emit({"fatal": str(exc)}, args.json)
         return 1
     except KeyboardInterrupt:

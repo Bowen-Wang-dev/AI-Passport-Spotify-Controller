@@ -4,8 +4,6 @@
 
 M1 安装、CLI、Mock/真实测试和限制见 [companion/README.md](../companion/README.md)。开发规范与产品范围不变。 / See [companion/README.md](../companion/README.md) for M1 installation, CLI, Mock/actual tests and limitations. The development rules and product scope remain unchanged.
 
-**2026-11-07 阶段交付 / Interim submission:** 已完成、未完成、本轮修改和测试证据见 [SUBMISSION_STATUS.md](SUBMISSION_STATUS.md)；M1 进行中，未完整验收。 / See the report for implemented work, gaps, changes and verification; M1 remains in progress, not fully qualified.
-
 ## 简体中文
 
 ### 1. 仓库结构（M1 已实现，其余为计划）
@@ -54,7 +52,10 @@ AI-Passport-Spotify-Controller/
 - C / ESP-IDF：检查返回码、限定分配/缓冲区、按键去抖、网络/GUI 线程安全、不阻塞 LVGL UI。
 - 协议：版本校验、显式 JSON Schema 思路、最大长度、错误码、过期状态过滤、事件 ID 去重。
 - 测试：用**原创虚构歌词**及自制/可许可的测试封面，禁止把真实受版权保护的歌词样本打包进仓库。
-- 记录设备芯片/flash/显示屏、BSP、ESP-IDF、Python、Spotify 版本以及测试结果；不从“编译成功”推断“真机可用”。
+- 记录设备芯片/flash/显示屏、BSP、ESP-IDF、Python、Spotify 版本以及测试结果；不从“编译成功”或 Mock 通过推断“真机可用”。
+- UP 首按分发 Seek(0)，适配器返回原生接受即成功/pending，并启动严格 0–2.000 秒（含边界）窗口；后台观察不阻塞第二次 UP、不增加分发宽限。缺证据是 accepted-unconfirmed，不撤销窗口或伪造 observed；明确切歌/连接变化、拒绝或观察到错误状态才撤销。同曲第二次 UP 必须通过原生 identity/generation/截止时间门禁；超时重新 Seek(0)，没有 Previous 回退。
+- 终端读取保留真实 down/up/repeat，不能仅因成批到达判为合成输入或丢弃有效独立按压；VT 终端须保留真实 key-up/repeat，否则无法保证物理语义。`ButtonInputQueue` 当前是独立组件，未接入 CLI。
+- `press` 默认返回接受结果；`--observe` 结束前最多等待 3 秒并额外输出观察事件，`watch` 自动输出观察通知。退出码 0 与 accepted/pending 不证明已观察完成；真实控制另需明确授权。
 
 ### 5. 推荐首个开发任务（M1）
 
@@ -91,7 +92,11 @@ Windows 10 1809+ or Windows 11 with Spotify Desktop; Python 3.11+ as a starting 
 
 ### 4. Quality and tests
 
-For Python, use type hints, structured diagnostics, adapters and deterministic tests. For ESP-IDF, validate return codes, set memory and message limits, debounce inputs and update LVGL from the correct task. Validate protocol versions, payload sizes, errors, stale revisions and event-ID deduplication. Use self-authored fictional lyrics and licensed test artwork. Record exact PC/player/toolchain/board versions and results. A successful compile is not a hardware validation.
+For Python, use type hints, structured diagnostics, adapters and deterministic tests. For ESP-IDF, validate return codes, set memory and message limits, debounce inputs and update LVGL from the correct task. Validate protocol versions, payload sizes, errors, stale revisions and event-ID deduplication. Use self-authored fictional lyrics and licensed test artwork. Record exact PC/player/toolchain/board versions and results. A successful compile or Mock run is not live/hardware validation.
+
+First UP dispatches Seek(0); native acceptance returned by the adapter succeeds as accepted/pending and starts a strict 0–2.000-second inclusive window. Background observation must neither block the second UP nor add dispatch grace. Missing evidence is accepted-unconfirmed and does not disarm or fabricate observed success; explicit track/connection changes, rejection or observed wrong state disarm. Second same-track UP must pass the native identity/generation/deadline gate. Timeout starts a fresh Seek(0), with no Previous fallback.
+
+Preserve physical terminal down/up/repeat records. Batch arrival alone does not prove synthetic input or justify dropping valid distinct presses. VT terminals must preserve true key-up/repeat information or physical semantics cannot be guaranteed. `ButtonInputQueue` is standalone, not integrated into the CLI. Default `press` reports acceptance; `--observe` waits up to three seconds at the end for extra observation events, and `watch` emits observation notifications automatically. Exit 0/accepted/pending is not proof of observed completion. Actual player controls require separate explicit authorization.
 
 ### 5. First implementation task (M1)
 

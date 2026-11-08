@@ -3,7 +3,7 @@ from typing import Callable
 
 import pytest
 
-from passport_companion.models import PlaybackStatus
+from passport_companion.models import PlaybackSnapshot, PlaybackStatus
 from passport_companion.spotify import MAX_ARTWORK_BYTES, SpotifyUnavailable, WindowsSpotifyAdapter
 
 
@@ -116,25 +116,31 @@ def test_maps_verified_binding_fields_and_caps(setup):
 
 def test_play_pause_next_previous_are_observed(setup):
     native, _, adapter = setup
-    assert adapter.pause().ok
-    assert adapter.play().ok
-    assert adapter.next().ok
-    assert adapter.previous().ok
+    for control in (adapter.pause, adapter.play, adapter.next, adapter.previous):
+        result = control()
+        assert result.ok and result.accepted and result.observed and result.confirmed
+        assert not result.pending and result.reason is None
     assert native.calls == ["pause", "play", "next", "previous"]
 
 
 def test_seek_zero_is_observed_and_preserves_pause(setup):
     native, _, adapter = setup
     native.raw.status = 2
-    assert adapter.seek(0).ok
+    result = adapter.seek(0)
+    assert result.ok and result.accepted and result.observed and result.confirmed
+    assert not result.pending and result.reason is None
     assert native.raw.position_ms == 0 and native.raw.status == 2
     assert native.calls == [("seek_ms", 0)]
 
 
-def test_dispatch_true_is_not_seek_success(setup):
+def test_seek_acceptance_succeeds_without_observation(setup):
     native, _, adapter = setup
     native.effective = False
-    assert adapter.seek(0).error == "confirmation_timeout"
+    result = adapter.seek(0)
+    assert result.ok and result.accepted
+    assert not result.observed and not result.confirmed and not result.pending
+    assert result.error is None and result.reason == "confirmation_timeout"
+    assert result.state == "accepted_unconfirmed"
     assert adapter.pause().error == "confirmation_timeout"
     assert adapter.next().error == "confirmation_timeout"
 
@@ -172,7 +178,9 @@ def test_transient_metadata_cannot_confirm_skip(setup):
 def test_native_false_and_exception(setup):
     native, _, adapter = setup
     native.accepted = False
-    assert adapter.seek(0).error == "command_rejected"
+    result = adapter.seek(0)
+    assert result.error == "operation_rejected"
+    assert not result.ok and not result.accepted and not result.pending
     native.raises = True
     assert adapter.next().error == "call_failed"
 
@@ -256,3 +264,332 @@ def test_start_failure_cleans_up(setup):
     with pytest.raises(SpotifyUnavailable):
         WindowsSpotifyAdapter(native, clock=clock, sleep=clock.sleep, startup_timeout=0)
     assert "close" in native.calls
+
+
+def test_request_seek_returns_acceptance_without_waiting(setup):
+    native, clock, adapter = setup
+    native.effective = False
+    request = adapter.request_seek(0)
+    assert request.result.ok and request.result.accepted and request.result.pending
+    assert not request.result.observed and not request.result.confirmed
+    assert request.result.state == "pending"
+    assert request.before.identity == adapter.snapshot().identity
+    assert request.dispatched_at == clock.now == 0
+    assert native.calls == [("seek_ms", 0)]
+
+
+def test_observing_rejected_seek_does_not_read_or_dispatch(setup):
+    native, _, adapter = setup
+    native.accepted = False
+    request = adapter.request_seek(0)
+    adapter.snapshot = lambda: pytest.fail("rejected requests need no observation")
+    assert adapter.observe_seek(request) is request.result
+    assert native.calls == [("seek_ms", 0)]
+
+
+@pytest.mark.parametrize("status", [2, 3])
+def test_unchanged_zero_even_with_callback_is_unconfirmed(setup, status):
+    native, clock, adapter = setup
+    native.raw = replace(native.raw, status=status, position_ms=0)
+    request = adapter.request_seek(0)
+    clock.sleep(0.01)
+    adapter._on_state_changed(native.raw)
+    result = adapter.observe_seek(request)
+    assert result.ok and result.accepted and not result.observed and not result.pending
+    assert result.reason == "confirmation_timeout" and result.error is None
+    assert native.calls == [("seek_ms", 0)]
+
+
+@pytest.mark.parametrize("received", [None, 0.5, 2.0])
+def test_changed_timeline_with_missing_stale_or_future_timestamp_is_unconfirmed(setup, received):
+    native, clock, adapter = setup
+    native.effective = False
+    clock.sleep(1)
+    request = adapter.request_seek(0)
+    adapter.snapshot = lambda: replace(request.before, timeline_position_ms=0,
+                                       timeline_received_at=received, timeline_source="callback_receipt")
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+
+
+def test_smooth_position_alone_cannot_prove_seek(setup):
+    native, _, adapter = setup
+    native.effective = False
+    request = adapter.request_seek(0)
+    adapter.snapshot = lambda: replace(request.before, position_ms=0)
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+
+
+def test_valid_sample_reverting_to_original_zero_cannot_stay_latched(setup):
+    native, clock, adapter = setup
+    native.raw.position_ms = 0
+    request = adapter.request_seek(0)
+    native.raw.position_ms = 25
+    sleep = clock.sleep
+
+    def revert(seconds):
+        sleep(seconds)
+        if clock.now >= 0.1:
+            native.raw.position_ms = 0
+
+    adapter._sleep = revert
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+
+
+def test_synchronous_native_callback_is_post_dispatch_evidence(setup):
+    native, clock, adapter = setup
+
+    def seek(position):
+        accepted = native.execute(("seek_ms", position), position_ms=position)
+        adapter._on_state_changed(native.raw)
+        clock.sleep(0.025)
+        return accepted
+
+    native.seek_ms = seek
+    request = adapter.request_seek(0)
+    assert request.dispatched_at == 0
+    result = adapter.observe_seek(request)
+    assert result.ok and result.observed and not result.pending
+
+
+def test_native_dispatch_time_consumes_observation_budget(setup):
+    native, clock, adapter = setup
+
+    def slow_seek(position):
+        accepted = native.execute(("seek_ms", position), position_ms=position)
+        clock.sleep(0.2)
+        return accepted
+
+    native.seek_ms = slow_seek
+    request = adapter.request_seek(0)
+    adapter.snapshot = lambda: pytest.fail("expired observation must not poll")
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+    assert clock.now == 0.2
+
+
+def test_delayed_observation_has_no_new_timeout_budget(setup):
+    _, clock, adapter = setup
+    request = adapter.request_seek(0)
+    clock.sleep(0.15)
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+    assert clock.now == 0.2
+
+
+def test_slow_snapshot_cannot_confirm_past_deadline(setup):
+    _, clock, adapter = setup
+    request = adapter.request_seek(0)
+    snapshot = adapter.snapshot
+
+    def slow_snapshot():
+        clock.sleep(0.04)
+        return snapshot()
+
+    adapter.snapshot = slow_snapshot
+    result = adapter.observe_seek(request)
+    assert result.ok and not result.observed and result.reason == "confirmation_timeout"
+    assert clock.now < 0.25
+
+
+@pytest.mark.parametrize("timing", ["before", "during_read", "during_wait"])
+def test_seek_observation_cancellation_is_bounded_and_unconfirmed(setup, timing):
+    native, clock, adapter = setup
+    request = adapter.request_seek(0)
+    cancelled = timing == "before"
+    snapshot = adapter.snapshot
+    sleep = clock.sleep
+
+    def read():
+        nonlocal cancelled
+        state = snapshot()
+        if timing == "during_read":
+            cancelled = True
+        return state
+
+    def wait(seconds):
+        nonlocal cancelled
+        sleep(seconds)
+        cancelled = True
+
+    adapter.snapshot = read
+    adapter._sleep = wait
+    result = adapter.observe_seek(request, cancelled=lambda: cancelled)
+    assert result.ok and result.accepted and not result.observed and not result.pending
+    assert result.error is None and result.reason == "superseded"
+    assert clock.now <= 0.05
+    assert native.calls == [("seek_ms", 0)]
+
+
+@pytest.mark.parametrize("change, error", [
+    ("closed", "disconnected"), ("opened", "disconnected"),
+    ("track", "track_changed"), ("metadata", "track_changed"),
+    ("paused", "playback_state_changed"), ("stopped", "playback_state_changed"),
+])
+def test_explicit_seek_state_failures_remain_failures(setup, change, error):
+    native, _, adapter = setup
+    request = adapter.request_seek(0)
+    if change in native.callbacks:
+        native.callbacks[change]()
+    elif change == "metadata":
+        native.raw.title = "Other song"
+    else:
+        native.raw.status = 2 if change == "paused" else 1
+    result = adapter.observe_seek(request)
+    assert not result.ok and result.accepted and not result.observed and not result.pending
+    assert result.error == error and result.reason is None
+    assert native.calls == [("seek_ms", 0)]
+
+
+def test_unstable_observation_is_accepted_unconfirmed(setup):
+    native, clock, adapter = setup
+    request = adapter.request_seek(0)
+    adapter.snapshot = lambda: PlaybackSnapshot(error="snapshot_unstable")
+    result = adapter.observe_seek(request)
+    assert result.ok and result.accepted and not result.observed and not result.pending
+    assert result.reason == "snapshot_unstable" and result.error is None
+    assert clock.now == 0.2
+    assert native.calls == [("seek_ms", 0)]
+
+
+def test_read_failure_after_acceptance_remains_disconnection(setup):
+    native, _, adapter = setup
+    request = adapter.request_seek(0)
+    native.read_raises = True
+    result = adapter.observe_seek(request)
+    assert not result.ok and result.accepted and result.error == "disconnected"
+
+
+def test_pause_restoration_is_bounded_by_original_deadline(setup):
+    native, clock, adapter = setup
+    native.raw.status = 2
+    native.seek_ms = lambda position: native.execute(("seek_ms", position), position_ms=0, status=3)
+    request = adapter.request_seek(0)
+    native.effective = False
+    clock.sleep(0.1)
+    result = adapter.observe_seek(request)
+    assert not result.ok and result.accepted and result.error == "pause_not_preserved"
+    assert clock.now == 0.2
+    assert native.calls == [("seek_ms", 0), "pause"]
+
+
+def test_known_pause_failure_survives_cancellation_without_restoration(setup):
+    native, _, adapter = setup
+    native.raw.status = 2
+    native.seek_ms = lambda position: native.execute(("seek_ms", position), position_ms=0, status=3)
+    request = adapter.request_seek(0)
+    checks = 0
+
+    def cancelled():
+        nonlocal checks
+        checks += 1
+        return checks >= 3
+
+    result = adapter.observe_seek(request, cancelled=cancelled)
+    assert not result.ok and result.error == "pause_not_preserved"
+    assert "superseded" in result.detail
+    assert native.calls == [("seek_ms", 0)]
+
+
+def test_pause_restoration_never_controls_changed_track(setup):
+    native, _, adapter = setup
+    native.raw.status = 2
+    native.seek_ms = lambda position: native.execute(("seek_ms", position), position_ms=0, status=3)
+    request = adapter.request_seek(0)
+    restore = adapter._restore_seek_pause
+
+    def change_track(receipt, cancelled):
+        native.raw.title = "New track"
+        return restore(receipt, cancelled)
+
+    adapter._restore_seek_pause = change_track
+    result = adapter.observe_seek(request)
+    assert not result.ok and result.error == "pause_not_preserved"
+    assert "state_changed" in result.detail
+    assert native.calls == [("seek_ms", 0)]
+
+
+@pytest.mark.parametrize("refusal", ["refused", "raised"])
+def test_pause_restoration_refusal_preserves_seek_failure(setup, refusal):
+    native, _, adapter = setup
+    native.raw.status = 2
+    native.seek_ms = lambda position: native.execute(("seek_ms", position), position_ms=0, status=3)
+    request = adapter.request_seek(0)
+    native.accepted = False
+    native.raises = refusal == "raised"
+    result = adapter.observe_seek(request)
+    assert not result.ok and result.accepted and result.error == "pause_not_preserved"
+    assert native.calls == [("seek_ms", 0), "pause"]
+
+
+def test_seek_generation_gate_rechecks_capability(setup):
+    native, _, adapter = setup
+    snapshot = adapter.snapshot
+    changed = False
+
+    def read():
+        nonlocal changed
+        state = snapshot()
+        if not changed:
+            changed = True
+            native.raw.can_seek = False
+            adapter._on_state_changed(native.raw)
+        return state
+
+    adapter.snapshot = read
+    result = adapter.request_seek(0).result
+    assert not result.ok and not result.accepted and result.error == "not_supported"
+    assert not native.calls
+
+
+def test_seek_identity_gate_rejects_callback_after_preflight(setup):
+    native, _, adapter = setup
+    snapshot = adapter.snapshot
+
+    def read():
+        state = snapshot()
+        native.callbacks["track"]()
+        return state
+
+    adapter.snapshot = read
+    result = adapter.request_seek(0).result
+    assert not result.ok and not result.accepted and result.error == "state_changed"
+    assert not native.calls
+
+
+def test_seek_expected_identity_is_checked_before_dispatch(setup):
+    native, _, adapter = setup
+    expected = adapter.snapshot().identity
+    native.callbacks["track"]()
+    result = adapter.request_seek(0, expected_identity=expected).result
+    assert not result.ok and not result.accepted and result.error == "state_changed"
+    assert not native.calls
+
+
+@pytest.mark.parametrize("expire_during_read", [False, True])
+def test_previous_deadline_rejects_just_late_dispatch_without_grace(setup, expire_during_read):
+    native, clock, adapter = setup
+    snapshot = adapter.snapshot
+
+    def read():
+        state = snapshot()
+        clock.sleep(0.100001)
+        return state
+
+    if expire_during_read:
+        adapter.snapshot = read
+    else:
+        clock.sleep(0.100001)
+    result = adapter.previous(valid_until=0.1)
+    assert not result.ok and not result.accepted and result.error == "window_expired"
+    assert native.calls == []
+
+
+def test_previous_deadline_allows_exact_inclusive_boundary(setup):
+    native, clock, adapter = setup
+    clock.sleep(0.1)
+    result = adapter.previous(valid_until=0.1)
+    assert result.ok and result.accepted and result.observed and result.confirmed
+    assert native.calls == ["previous"]

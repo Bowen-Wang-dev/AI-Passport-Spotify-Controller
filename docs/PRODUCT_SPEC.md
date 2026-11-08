@@ -1,6 +1,6 @@
 # 产品需求规格 / Product Requirements Specification
 
-**版本 / Version:** v0.1 (draft) · **日期 / Date:** 2026-11-05 · **状态 / Status:** 已确定 MVP 范围，待实现 / Scope agreed, not implemented
+**版本 / Version:** v0.1 (draft) · **日期 / Date:** 2026-11-08 · **状态 / Status:** MVP 范围已确定；M1 本地原型未完整验收，设备/网络待实现 / Scope agreed; M1 local prototype unqualified, device/network pending
 
 ## 简体中文
 
@@ -43,11 +43,11 @@ AI Passport Spotify Controller 是 **Windows 版 Spotify 的无线状态显示�
 | **DOWN** | Next | 单击立即下一首 |
 
 **UP 状态机**：
-1. 第一次有效 UP 发送 Seek(0)，记录成功的动作及单调时钟时间，进入 2 秒窗口；若 Seek 不可用，应返回失败并提示，不默默跳上一首。
-2. 同一首歌曲在窗口内第二次有效 UP 发送 Previous，然后关闭窗口。
-3. 超时、切歌、连接重置时清除窗口；再次 UP 当作首次操作。
-4. 暂停状态下 Seek(0) 不应强制恢复播放。
-5. 需按键去抖（建议初值 30–50 ms，实机调整），保证一次物理按压只触发一次。
+1. 第一次有效 UP 发送 Seek(0)。适配器返回原生接受时立即返回成功的 accepted/pending，以此刻的单调时钟开始严格的 **0–2.000 秒（含边界）**窗口；不等待观察，不附加分发宽限。Seek 不可用或被拒绝时返回失败，不默默跳上一首。
+2. 同曲窗口内第二次有效 UP 请求 Previous，关闭窗口；实际原生分发仍须通过曲目 identity、连接/曲目 generation 和严格截止时间门禁。
+3. 观察在后台异步进行。新证据证明目标状态时才标为 observed；没有新证据则为 accepted-unconfirmed，仍是已接受的成功请求，不伪造确认、不撤销窗口。明确切歌、连接变化、拒绝或观察到错误状态会撤销窗口。
+4. 超过截止时间的 UP 重新发送 Seek(0)，不执行过期 Previous，也不因 Seek 失败隐式回退 Previous。暂停状态下 Seek(0) 不应强制恢复播放。
+5. 需按键去抖（建议初值 30–50 ms，实机调整），保证一次物理按压只触发一次。终端输入保留真实 down/up/repeat 语义，长按 repeat 不生成双击；不能仅因记录成批到达就断言为合成输入或丢弃排队的有效独立按压。
 
 其他失败条件：Spotify 未运行、不可控制的广告、媒体能力不可用、网络断开，均不得悄悄执行不同命令。可给短暂的错误状态但不添加新功能。
 
@@ -65,7 +65,7 @@ AI Passport Spotify Controller 是 **Windows 版 Spotify 的无线状态显示�
 - **F-01** Windows 播放歌曲时，设备显示非空歌曲名/歌手，封面可用则显示，且**声音只从 Windows PC 的既有输出设备发出**。
 - **F-02** 设备展示当前+下一行同步歌词，当前行随播放进度变化；无匹配歌词可正常退化。
 - **F-03** Windows 端暂停、恢复、切歌、拖动进度后，设备最终同步到正确状态，不需要重启。
-- **F-04** UP 首按从头播放；在同曲 2 秒内再次按 UP 切上一首；超过 2 秒再次按仅从头播放。
+- **F-04** UP 首按发送 Seek(0)；适配器返回原生接受起同曲 0–2.000 秒（含边界）内第二次有效 UP 经原生门禁请求 Previous；超时重新 Seek(0)。异步观察缺证据不撤销窗口，不冒充 observed；拒绝、明确切歌/连接变化或观察到错误状态会撤销。
 - **F-05** OK 切换播放/暂停；DOWN 切下一首。
 - **F-06** 封面、歌词、长中文标题、无封面、网络断线、Spotify 关闭均不能引发设备崩溃。
 - **F-07** 断线重连后重新同步完整快照；旧封面和旧歌词不得长期错误残留。
@@ -113,7 +113,7 @@ Highlight the current lyric and dim the next. Show **No synced lyrics** when mis
 | **OK** | Toggle Play/Pause |
 | **DOWN** | Next |
 
-The **Companion** owns the UP timing state machine. Only a successful first Seek(0) arms the 2-second window; seek failure must not silently change tracks. A valid second press triggers Previous and clears the window. Clear on timeout, track change or connection reset. Seeking while paused does not force playback. Debounce buttons; begin with 30–50 ms and refine on hardware.
+The **Companion** owns the UP state machine. First UP dispatches Seek(0); the adapter returning native acceptance is a successful accepted/pending request and starts a strict **0–2.000-second inclusive** monotonic window, without waiting for observation or adding dispatch grace. A second valid same-track UP requests Previous and consumes the window; actual native dispatch must still pass identity, connection/track generation and deadline checks. Observation is asynchronous: only fresh evidence proves observed success. Missing evidence remains accepted-unconfirmed and does not disarm. Explicit track/connection changes, rejection or an observed wrong state disarm. After timeout, UP starts a fresh Seek(0); failed Seek never implicitly falls back to Previous. Seeking while paused does not force playback. Debounce buttons; begin with 30–50 ms and refine on hardware. Preserve physical console down/up/repeat records: holding a key is not a double-press. Batch arrival alone does not prove synthetic input, and valid queued distinct presses must not be dropped.
 
 If Spotify is closed, ads are non-skippable, capabilities are unavailable or connection is lost, report failure without silently substituting another control.
 
@@ -126,7 +126,7 @@ Use LRCLIB as a candidate source for timestamped LRC, matching title, artist, al
 - **F-01:** Display current title and artist and available artwork while all music stays on existing **Windows audio output**.
 - **F-02:** Show current and next synced lyric lines, changing at correct timestamps; gracefully handle no match.
 - **F-03:** Eventually reflect host-side pause, resume, skip and seek without reboot.
-- **F-04:** UP: seek to start, second press on same track within 2 seconds: previous; after timeout: seek to start again.
+- **F-04:** First UP dispatches Seek(0); a valid second same-track UP within 0–2.000 seconds inclusive from adapter-returned native acceptance requests Previous through the native gate. Timeout starts a fresh Seek(0). Missing asynchronous evidence does not disarm or imply observed success; rejection, explicit track/connection change or observed wrong state disarms.
 - **F-05:** OK toggles play/pause; DOWN skips next.
 - **F-06:** Artwork failure, no lyrics, long Unicode strings, disconnect and Spotify shutdown do not crash the device.
 - **F-07:** Full fresh state after reconnect; no persistent stale art or lyrics.

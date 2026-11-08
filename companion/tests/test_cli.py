@@ -3,6 +3,8 @@ import json
 import pytest
 
 from passport_companion.cli import main
+from passport_companion.mock import MockSpotifyAdapter
+from passport_companion.models import ControlResult
 from passport_companion.spotify import SpotifyUnavailable
 
 
@@ -19,6 +21,36 @@ def test_mock_up_double_in_one_process(capsys):
     rows = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
     assert [r["action"] for r in rows] == ["seek_zero", "previous"]
     assert all(row["ok"] for row in rows)
+
+
+def test_observe_emits_a_separate_truthful_result(capsys):
+    assert main(["--mock", "--json", "press", "up", "--observe"]) == 0
+    rows = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 2
+    assert rows[0]["accepted"] and rows[0]["pending"] and not rows[0]["observed"]
+    assert rows[1]["event"] == "seek_observation" and rows[1]["observed"]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_observe_distinguishes_missing_evidence_from_real_failure(monkeypatch, capsys, failure):
+    player = MockSpotifyAdapter()
+    player.observe_seek = lambda request, **kwargs: (
+        ControlResult("seek_zero", False, "state_changed", accepted=True) if failure else
+        ControlResult("seek_zero", True, accepted=True, reason="confirmation_timeout"))
+    monkeypatch.setattr("passport_companion.cli.MockSpotifyAdapter", lambda: player)
+    assert main(["--mock", "--json", "press", "up", "--observe"]) == int(failure)
+    rows = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert rows[-1]["event"] == "seek_observation"
+    assert rows[-1]["accepted"] and not rows[-1]["observed"]
+    assert rows[-1]["error"] == ("state_changed" if failure else None)
+    assert rows[-1]["reason"] == (None if failure else "confirmation_timeout")
+
+
+def test_human_output_does_not_claim_acceptance_is_observation(capsys):
+    assert main(["--mock", "press", "up", "--observe"]) == 0
+    output = capsys.readouterr().out
+    assert "ACCEPTED (observation pending)" in output
+    assert "OBSERVED" in output and "SUCCESS" not in output
 
 
 def test_bounded_watch_and_doctor(capsys):

@@ -124,15 +124,19 @@
   "id": "passport-000042",
   "ok": true,
   "action": "seek_zero",
+  "accepted": true,
+  "observed": false,
+  "pending": true,
+  "reason": null,
   "error": null
 }
 ```
 
-动作可为 `seek_zero`、`previous`、`play_pause`、`next`；失败时 `ok:false` 和简短 `error`，例如 `unavailable`、`not_connected`、`not_supported`。不得把异常堆栈或密钥传给设备。
+动作可为 `seek_zero`、`previous`、`play_pause`、`next`。这是尚未实现的协议草案：`accepted` 表示原生接受，`observed` 才表示新证据证明效果，`pending` 表示观察仍在进行。Seek 接受即 `ok:true`，不等于已回零；后台观察结束缺证据时仍 `ok:true, accepted:true, observed:false, pending:false`，`reason` 可为 `confirmation_timeout`。不得据此伪造回零快照或撤销 UP 窗口。真正拒绝或观察失败用 `ok:false` 和简短 `error`；其他 transport 动作仍要求观察成功。后续观察通知须关联原事件 `id`，不能当作新的输入重放。不得把异常堆栈或密钥传给设备；本地 CLI 的观察事件不证明此 LAN 协议已实现。
 
 ### 4. 进度与歌词一致性
 
-- 主机在切歌/暂停/恢复/Seek 时立即下发新 `state`。
+- 主机观察到切歌/暂停/恢复/Seek 的新状态时立即下发 `state`；仅收到控制接受应答不能伪造进度或播放状态。
 - 播放期间建议约 **1 Hz** 状态/进度更新；设备可基于收到快照后的本地单调时钟做短时间插值，不依赖两端时钟绝对同步。实际频率需性能测量。
 - Companion 用最新已确认的播放位置选取当前/下一句，在行切换时发 `lyrics`。
 - 接收新 `track_rev` 后，设备先清空旧歌词/旧封面，再接收属于新版本的内容。
@@ -141,13 +145,13 @@
 
 ### 5. UP 双击控制状态机
 
-维护：`armed_track_rev`、`armed_at_monotonic`，初始为未激活。
-1. 有效 `up` 且**未处于同曲 2 秒窗口内** → 调用 Spotify Seek(0)；成功才进入窗口，并返回 `seek_zero`。
-2. 有效 `up` 且**处于同曲 2 秒窗口内** → 调用 Previous，并清空窗口，返回 `previous`。
-3. **2 秒从第一次有效按键在主机收到并成功执行后开始计时**。换歌、超时、断线立即清除。
-4. Seek 不支持或失败时，应答 `not_supported` / `unavailable`，不得暗中发 Previous；窗口不激活。
-5. 有限长度事件 ID 去重，避免网络重发造成“意外上一首”。对 `ok` 和 `down` 同样去重。
-6. 当用户在 Windows 上改变歌曲时，重置窗口。处于暂停状态 Seek 不改变暂停状态。
+维护：已激活的曲目 identity、连接/曲目 generation、`armed_at_monotonic` 与截止时间，初始未激活。
+1. 有效 `up` 且**未处于同曲窗口内** → 分发 Spotify Seek(0)；适配器返回原生接受即成功的 accepted/pending，并从此刻进入严格 **0–2.000 秒（含边界）**窗口。
+2. 有效 `up` 且**处于同曲窗口内** → 请求 Previous 并消耗窗口；原生实际分发门禁再次校验 identity、generation 和严格截止时间。
+3. 观察异步进行，不等待观察才开始计时，不附加分发宽限。缺少新证据是 accepted-unconfirmed，不伪造 observed，不撤销窗口；明确切歌、连接变化、拒绝或观察到错误状态会撤销。
+4. 超时后的 UP 重新 Seek(0)。Seek 不支持或被拒绝则明确失败，任何情况下均无隐式 Previous 回退。
+5. 有限长度事件 ID 去重，避免网络重发造成“意外上一首”。对 `ok` 和 `down` 同样去重；不能把排队的不同有效事件误当重复事件而丢弃。
+6. 暂停 Seek 不改变暂停状态。终端测试保留真实 down/up/repeat；仅成批到达不能证明是合成输入。设备端按键与 LAN 协议仍待实现。
 
 ### 6. 错误处理
 
@@ -181,15 +185,15 @@ See the JSON examples in Chinese section 3: they are deliberately fictional and 
 - `state`: player status, title/artist/album, position/duration, capabilities and relative cover path.
 - `lyrics`: two selected lyric strings (current and next), `mode:synced` or `mode:none`; never the full lyric file.
 - `input`: `up | ok | down` with unique event ID.
-- `ack`: confirm a concrete host action (`seek_zero | previous | play_pause | next`) or an explicit failure.
+- `ack`: report a host action (`seek_zero | previous | play_pause | next`) with separate `accepted`, `observed`, `pending`, `reason` and `error` fields. Accepted Seek is immediately `ok:true, pending:true`; this is not observed completion. A final accepted-unconfirmed result remains `ok:true, observed:false, pending:false`, with a reason such as `confirmation_timeout`. Other transport actions still require observed success. Genuine rejection or observed failure uses `ok:false` and an error. Later observations must correlate to the original input ID without replaying the action. This LAN schema remains a draft; local CLI observation events do not implement it.
 
 ### 4. Timing and recovery
 
-Send full state on track/seek/pause/resume changes and target ~1 Hz playback updates initially. The device may interpolate from receipt-time using its own monotonic clock, but must stop on pause/disconnect. Companion selects lyric lines from the latest player timeline and updates them at line boundaries. On track changes clear old art/lyrics immediately; discard stale revisions. HTTP artwork fetches validate token, revision and size. Reconnect always triggers a fresh snapshot and lyric pair. Offline controls are dropped, **not replayed later**.
+Send full state when track/seek/pause/resume changes are observed; an acceptance acknowledgement must not fabricate position or playback state. Target ~1 Hz playback updates initially. The device may interpolate from receipt-time using its own monotonic clock, but must stop on pause/disconnect. Companion selects lyric lines from the latest player timeline and updates them at line boundaries. On track changes clear old art/lyrics immediately; discard stale revisions. HTTP artwork fetches validate token, revision and size. Reconnect always triggers a fresh snapshot and lyric pair. Offline controls are dropped, **not replayed later**.
 
 ### 5. UP state machine
 
-Companion maintains the armed track revision and a monotonic timestamp. First UP invokes **Seek(0)**; only success arms a **2-second** window. A second UP on the **same track** in that window invokes Previous and disarms. Timeout, track changes, and disconnect disarm. No hidden Previous fallback if Seek(0) fails. Host-side timer starts after successful first command. Debounced device events and server-side ID deduplication prevent accidental duplicate commands. Seeking while paused must not force playing.
+Companion maintains armed track identity, connection/track generation and monotonic acceptance time/deadline. First UP dispatches **Seek(0)**; native acceptance returned by the adapter immediately succeeds as accepted/pending and starts a strict **0–2.000-second inclusive** window. A valid same-track second UP requests Previous and consumes the window; actual native dispatch must recheck identity, generation and deadline. Observation runs asynchronously, neither delaying arming nor adding dispatch grace. Missing fresh evidence remains accepted-unconfirmed without fabricating observed success or disarming. Explicit track/connection changes, rejection or an observed wrong state disarm. After timeout, UP starts a fresh Seek(0); there is never an implicit Previous fallback. Debounce device events and deduplicate repeated IDs without dropping distinct valid queued events. Console tests preserve physical down/up/repeat records; batching alone does not prove synthetic input. Seeking while paused must not force playing. Device input and the LAN protocol remain unimplemented.
 
 ### 6. Failures
 

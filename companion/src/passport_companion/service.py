@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from queue import Empty, Full, Queue
 from typing import Any
 
 from .artwork import ArtworkProcessor, ArtworkResult
@@ -20,7 +21,8 @@ class Companion:
                  artwork: ArtworkProcessor | None = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.spotify = spotify
-        self.buttons = ButtonController(spotify, clock=clock)
+        self.control_events: Queue[ControlResult] = Queue(maxsize=64)
+        self.buttons = ButtonController(spotify, clock=clock, on_observation=self.record_control_event)
         self._clock = clock
         self._lyrics_adapter = lyrics
         self._artwork_processor = artwork or ArtworkProcessor()
@@ -35,6 +37,29 @@ class Companion:
 
     def press(self, button: str) -> ControlResult:
         return self.buttons.press(button)
+
+    def record_control_event(self, result: ControlResult) -> None:
+        try:
+            self.control_events.put_nowait(result)
+            return
+        except Full:
+            pass
+        try:
+            self.control_events.get_nowait()
+        except Empty:
+            pass
+        try:
+            self.control_events.put_nowait(result)
+        except Full:
+            pass
+
+    def drain_control_events(self) -> list[ControlResult]:
+        results = []
+        while True:
+            try:
+                results.append(self.control_events.get_nowait())
+            except Empty:
+                return results
 
     def _lyrics_tick(self, track: Track | None, identity: tuple[object, ...] | None) -> None:
         if identity != self._track_key:
@@ -97,7 +122,7 @@ class Companion:
                 log.warning("Lyrics worker failed (%s)", type(exc).__name__)
 
     def close(self) -> None:
-        self.buttons.reset()
+        self.buttons.close()
         if self._executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
         self.spotify.close()
